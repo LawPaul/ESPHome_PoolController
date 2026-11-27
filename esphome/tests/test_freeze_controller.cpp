@@ -15,15 +15,14 @@ int main() {
   const int rot = 5 * 60;   // 5 min phases
   const float thr = 2.0f;
   const float hys = 1.0f;
-  const float normal = 44.0f;
+  const float normal = 14.0f;
 
   // --- Entry / exit with hysteresis ---
   {
     // Below threshold from inactive -> enters.
     auto d = freeze_tick(1.5f, thr, hys, /*was*/false, 0, rot, normal);
     assert(d.active && d.entered && !d.exited);
-    // Forced flow floors at 48 even though normal is 44.
-    assert(d.forced_flow == 48.0f);
+    assert(d.forced_flow == 14.0f);
 
     // Between thr and thr+hys while active -> holds active, no transition.
     d = freeze_tick(2.5f, thr, hys, /*was*/true, 0, rot, normal);
@@ -38,7 +37,7 @@ int main() {
     assert(!d.active && !d.entered && !d.exited);
   }
 
-  // --- Forced flow follows normal_flow when it exceeds the floor ---
+  // --- Higher configured freeze targets are honored ---
   {
     auto d = freeze_tick(0.0f, thr, hys, false, 0, rot, /*normal*/66.0f);
     assert(d.forced_flow == 66.0f);
@@ -111,7 +110,7 @@ int main() {
   {
     // Enters protection from inactive regardless of (absent) temperature.
     auto d = freeze_failsafe(thr, hys, /*was*/false, 0, rot, normal);
-    assert(d.active && d.entered && d.forced_flow == 48.0f);
+    assert(d.active && d.entered && d.forced_flow == 14.0f);
     // Rotation still cycles so no loop sits static during a sensor fault.
     auto d0 = freeze_failsafe(thr, hys, true, 0, rot, normal);
     auto d1 = freeze_failsafe(thr, hys, true, rot, rot, normal);
@@ -120,6 +119,132 @@ int main() {
     assert(d2.valve1_spa && d2.valve3_spa);
     // Never spuriously reports an exit (can't leave protection on a dead sensor).
     assert(!d0.exited && !d1.exited && !d2.exited);
+  }
+
+  using esphome::pool_control::FreezeFlowController;
+  using P = FreezeFlowController::Phase;
+  using M = FreezeFlowController::Mode;
+
+  // Start a stopped pump, then converge to 14 GPM on each hydraulic circuit.
+  {
+    FreezeFlowController c;
+    uint32_t t = 1000;
+    for (int circuit = 0; circuit < 3; ++circuit) {
+      auto o = c.tick(t, true, circuit, true, false, 14, 0, 0, true, 0);
+      assert(!o.actuate);  // never trim while valves travel
+      t += 40000;
+      o = c.tick(t, true, circuit, false, false, 14, 0, 0, true, 0);
+      assert(o.actuate && o.mode == M::Flow && o.setpoint == 20);
+      t += 30000;
+      o = c.tick(t, true, circuit, false, true, 14, 14, 1300, false, 20);
+      assert(o.phase == P::Establish && !o.actuate);  // 20 GPM not yet proven
+      t += 30000;
+      float rpm = 1500.0f + circuit * 200.0f;
+      o = c.tick(t, true, circuit, false, true, 14, 20, rpm, false, 20);
+      assert(o.phase == P::Hold && o.mode == M::Speed && o.setpoint == rpm);
+      float flow = 20;
+      while (flow > 14) {
+        t += 30000;
+        o = c.tick(t, true, circuit, false, true, 14, flow, rpm, false, 20);
+        assert(o.mode == M::Speed && o.actuate && o.setpoint < rpm);
+        assert(rpm - o.setpoint <= 50);
+        rpm = o.setpoint;
+        flow -= 1;
+      }
+      t += 30000;
+      o = c.tick(t, true, circuit, false, true, 14, 14, rpm, false, 20);
+      assert(o.phase == P::Hold && !o.actuate);
+      t += 30000;
+    }
+    auto o = c.tick(t, false, 2, false, true, 14, 14, 1200, false, 20);
+    assert(o.phase == P::Off && !o.actuate);  // release / service yields ownership
+  }
+
+  // Reapplying freeze must not overwrite low-flow RPM with a 14 GPM native
+  // command (which the pump would silently clamp to 20).
+  {
+    FreezeFlowController c;
+    c.tick(1000, true, 0, false, true, 14, 20, 1500, false, 20);
+    c.tick(31000, true, 0, false, true, 14, 20, 1500, false, 20);
+    auto o = c.tick(61000, true, 0, false, true, 14, 20, 1500, false, 20);
+    assert(o.mode == M::Speed && o.setpoint == 1450);
+    o = c.tick(62000, true, 0, false, true, 14, 20, 1450, false, 0);
+    assert(!o.actuate);
+    o = c.tick(63000, true, 0, false, false, 14, 0, 0, true, 0);
+    assert(o.actuate && o.mode == M::Flow && o.setpoint == 20);
+  }
+
+  // No-flow recovery is bounded, and rotating valves cannot clear a fault.
+  {
+    FreezeFlowController c;
+    c.tick(1000, true, 0, false, true, 14, 0, 900, true, 0);
+    auto o = c.tick(301000, true, 0, false, true, 14, 0, 900, true, 20);
+    assert(c.faulted() && o.actuate && o.mode == M::Flow && o.setpoint == 20);
+    c.tick(302000, true, 1, true, true, 14, 0, 900, true, 20);
+    o = c.tick(342000, true, 1, false, true, 14, 20, 1500, false, 20);
+    assert(c.faulted() && !o.actuate);
+    o = c.tick(343000, true, 1, false, false, 14, 0, 0, true, 0);
+    assert(o.actuate && o.mode == M::Flow && o.setpoint == 20);
+  }
+
+  // A pump that never starts must not reset the establishment timeout.
+  {
+    FreezeFlowController c;
+    auto o = c.tick(1000, true, 0, false, false, 14, 0, 0, true, 0);
+    assert(o.actuate && o.setpoint == 20);
+    for (uint32_t t = 31000; t < 301000; t += 30000) {
+      o = c.tick(t, true, 0, false, false, 14, 0, 0, true, 0);
+      assert(o.phase == P::Establish && !o.actuate);
+    }
+    o = c.tick(301000, true, 0, false, false, 14, 0, 0, true, 0);
+    assert(c.faulted() && o.actuate && o.mode == M::Flow && o.setpoint == 20);
+  }
+
+  // Native-flow targets restore after travel and live target changes.
+  {
+    FreezeFlowController c;
+    auto o = c.tick(1000, true, 0, false, true, 28, 20, 1500, false, 20);
+    assert(o.actuate && o.mode == M::Flow && o.setpoint == 28);
+    o = c.tick(31000, true, 0, false, true, 28, 28, 1700, false, 20);
+    assert(!o.actuate);
+    c.tick(32000, true, 1, true, true, 28, 20, 1500, false, 0);
+    o = c.tick(72000, true, 1, false, true, 28, 20, 1500, false, 20);
+    assert(o.actuate && o.setpoint == 28);
+    o = c.tick(73000, true, 1, false, true, 14, 28, 1700, false, 20);
+    assert(o.actuate && o.mode == M::Flow && o.setpoint == 20);
+  }
+
+  // Recovery trip history survives rotations; the third trip parks at 20 GPM.
+  {
+    FreezeFlowController c;
+    uint32_t t = 1000;
+    for (int circuit = 0; circuit < 3; ++circuit) {
+      auto o = c.tick(t, true, circuit, false, true, 14, 20, 1500, false, 0);
+      assert(o.phase == P::Establish);
+      t += 30000;
+      o = c.tick(t, true, circuit, false, true, 14, 20, 1500, false, 20);
+      assert(o.phase == P::Hold);
+      t += 30000;
+      c.tick(t, true, circuit, false, true, 14, 0, 1500, true, 20);
+      t += 30000;
+      o = c.tick(t, true, circuit, false, true, 14, 0, 1500, true, 20);
+      if (circuit < 2) {
+        assert(o.phase == P::Bump && o.mode == M::Speed);
+      } else {
+        assert(o.phase == P::Fault && o.mode == M::Flow && o.setpoint == 20);
+        assert(c.faulted());
+      }
+      t += 1000;
+    }
+  }
+
+  // Unavailable telemetry cannot hand control over to an invalid RPM.
+  {
+    FreezeFlowController c;
+    auto o = c.tick(1000, true, 0, false, false, 14, NAN, NAN, false, 20);
+    assert(o.actuate && o.mode == M::Flow && o.setpoint == 20);
+    o = c.tick(31000, true, 0, false, true, 14, NAN, NAN, false, 20);
+    assert(o.phase == P::Establish && !o.actuate);
   }
 
   printf("All freeze controller tests passed.\n");

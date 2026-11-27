@@ -387,6 +387,7 @@ interval:
   # as an escape hatch; the two must never both drive the pump.
   - interval: 30s
     then:
+      - script.execute: freeze_flow_apply
       - lambda: |-
           bool idle = id(pool_ctrl).effective_is_pool_idle() &&
                       !id(holding_rpm_mode).state;
@@ -496,9 +497,9 @@ interval:
           uint32_t minrt = (uint32_t) (id(freeze_min_runtime_min).state * 60000.0f);
           auto d = failed
               ? id(pool_ctrl).freeze_failsafe(id(freeze_threshold_c).state, 1.0f,
-                                              sod, rot, id(normal_flow).state)
+                                              sod, rot, id(freeze_flow).state)
               : id(pool_ctrl).freeze_tick(t, id(freeze_threshold_c).state, 1.0f,
-                                          sod, rot, id(normal_flow).state,
+                                          sod, rot, id(freeze_flow).state,
                                           felapsed, minrt);
           if (failed && d.entered)
             ESP_LOGW("freeze", "Outdoor probe unreadable -> FAIL-SAFE freeze circulation");
@@ -546,8 +547,8 @@ script:
   # suspended by service or freeze, unlike the freeze/chlorine automation.
   #
   # Speed (rpm) mode is exempt from the DIP — not from the guard. The rpm-mode
-  # path exists only to run the idle holding scene BELOW the 20 GPM flow-mode
-  # floor, so the pump is already slower than the valve-change creep; dipping
+  # idle path runs BELOW the 20 GPM flow-mode floor, so the pump is already
+  # slower than the valve-change creep; dipping
   # would mean commanding a GPM setpoint at a pump that is in rpm mode. The
   # restore leg still runs (via pump_restore) so the mode-correct steady-state
   # target is re-asserted after travel.
@@ -564,6 +565,12 @@ script:
       - lambda: |-
           id(valve_motion_until) = id(pool_ctrl).nonzero_timestamp_ms(
               millis() + (uint32_t) (id(valve_delay_s).state * 1000.0f));
+          if (id(pool_ctrl).freeze_active() && !id(pool_ctrl).service_active()) {
+            // Do not carry a circuit's RPM into different freeze plumbing.
+            id(pump_run_rpm)->stop();
+            id(holding_steady_n) = 0;
+            id(pump_run_flow)->execute(20.0f);
+          }
           auto action = id(pool_ctrl).valve_travel_action(
               id(valve_stop_window), id(relay_pump_power).state, id(pump_speed_mode),
               id(pump_desired_flow), id(valve_change_flow).state, id(valve_delay_s).state);
@@ -833,7 +840,7 @@ script:
           id(pentair_pump).set_run(true);
 
   # Set pump SPEED (rpm) with the same comms interlock as pump_run_flow. This is
-  # the low-power escape hatch: the IntelliFlo's FLOW mode will not accept a
+  # the low-power path for idle holding and freeze: FLOW mode will not accept a
   # setpoint under 20 GPM (firmware floor, clamped in protocol.h), and on this
   # system 20 GPM costs ~1790 rpm / ~310 W. Speed mode accepts 450-3450 rpm, and
   # pump power goes as rpm^3, so dropping below the flow-mode floor is where the
@@ -842,8 +849,8 @@ script:
   # Deliberately NOT a general replacement for pump_run_flow: every other scene
   # has a hydraulic job specified in GPM (spillway sheet, booster feed rate,
   # fountain height, filter max), and closed-loop flow mode holds those against a
-  # loading filter. Only the idle holding scene — whose only requirement is
-  # "enough flow to keep the salt cell's flow switch closed" — uses rpm.
+  # loading filter. Idle holding and freeze use measured-flow RPM feedback below
+  # the native floor; the fixed-RPM override remains idle-only.
   - id: pump_run_rpm
     parameters:
       rpm: float
@@ -859,8 +866,8 @@ script:
       - delay: 3s
       - lambda: |-
           // No valve-creep clamp here: see the note on valve_travel_guard. The
-          // rpm path only ever runs the idle holding scene, which is already
-          // below the creep flow. A fountain STOP window still applies though —
+          // Idle RPM is already below the creep flow; freeze returns to flow
+          // mode on valve movement. A fountain STOP window still applies though —
           // leaving fountains for idle holding moves valve4 on the way out.
           if (id(pool_ctrl).travel_stop_active(id(valve_stop_window), millis(),
                                                id(valve_motion_until))) {
@@ -888,13 +895,45 @@ script:
     then:
       - if:
           condition:
-            lambda: 'return id(pump_speed_mode);'
+            lambda: 'return id(pool_ctrl).freeze_active() && !id(pool_ctrl).service_active();'
           then:
-            - script.execute: holding_rpm_apply
+            - script.execute: freeze_flow_apply
           else:
-            - script.execute:
-                id: pump_run_flow
-                flow: !lambda 'return id(pump_desired_flow);'
+            - if:
+                condition:
+                  lambda: 'return id(pump_speed_mode);'
+                then:
+                  - script.execute: holding_rpm_apply
+                else:
+                  - script.execute:
+                      id: pump_run_flow
+                      flow: !lambda 'return id(pump_desired_flow);'
+
+  - id: freeze_flow_apply
+    mode: single
+    then:
+      - lambda: |-
+          int circuit = id(pool_ctrl).suction_source(
+              id(relay_valve1).state, id(relay_valve2).state);
+          bool active = id(pool_ctrl).freeze_active() && !id(pool_ctrl).service_active();
+          bool travelling = id(pool_ctrl).remaining_motion_ms(
+              millis(), id(valve_motion_until)) > 0;
+          auto out = id(pool_ctrl).freeze_flow_tick(
+              millis(), active, circuit, travelling,
+              id(pentair_pump).running(), id(freeze_flow).state,
+              id(pump_flow_avg).state, id(pump_rpm).state,
+              id(alarm_no_flow).state, id(holding_steady_n));
+          if (!out.actuate) return;
+          if (out.mode == esphome::pool_control::HoldingFlowController::Mode::Flow) {
+            ESP_LOGI("freeze", "Flow loop -> %.1f GPM (phase %d)",
+                     out.setpoint, (int) out.phase);
+            id(pump_run_flow)->execute(out.setpoint);
+          } else {
+            ESP_LOGI("freeze", "Flow loop -> %.0f RPM (target %.1f GPM)",
+                     out.setpoint, id(freeze_flow).state);
+            id(pump_run_rpm)->execute(out.setpoint);
+          }
+          id(holding_steady_n) = 0;
 
   # Command the holding speed setpoint for the suction path valve2 is on RIGHT
   # NOW. Speed mode is open-loop, so the skimmer and main-drain paths make
@@ -1073,7 +1112,7 @@ script:
           auto r = id(pool_ctrl).resolve_plumbing(
               id(pool_ctrl).base_mode(), id(pool_ctrl).service_active(),
               id(pool_ctrl).freeze_active(), id(pool_ctrl).cleaning_active(),
-              id(clean_phase_now), sod, rot, id(normal_flow).state);
+              id(clean_phase_now), sod, rot, id(freeze_flow).state);
           if (!r.actuate) return;   // SERVICE: technician owns the equipment.
 
           // Blower (spa air) -- owned by the resolved pattern.
@@ -1097,32 +1136,27 @@ script:
           if (r.valve3_spa)      id(relay_valve3).turn_on(); else id(relay_valve3).turn_off();
           if (r.valve4_fountain) id(relay_valve4).turn_on(); else id(relay_valve4).turn_off();
 
-          // Idle HOLDING may run in the pump's SPEED (rpm) mode instead, to get
-          // below the 20 GPM flow-mode floor (see pump_run_rpm). Only the
-          // HOLDING selector qualifies, and never under freeze: freeze commands
-          // a forced GPM because its job is a guaranteed flow rate, not a
-          // guaranteed shaft speed.
-          if (!r.forced_flow && (int) r.flow == 0 && id(holding_rpm_mode).state) {
+          if (r.forced_flow) {
+            id(freeze_flow_apply)->execute();
+            return;
+          }
+
+          // The fixed-RPM override only applies to idle holding.
+          if ((int) r.flow == 0 && id(holding_rpm_mode).state) {
             id(holding_rpm_apply)->execute();
             return;
           }
 
-          // Flow. Freeze commands a forced GPM directly; scene/cleaning map the
-          // pure FlowSel selector to the live GPM number entity (the numbers
-          // can't live in the framework-free core). Only place FlowSel -> gpm.
+          // Scene/cleaning map the pure FlowSel selector to the live GPM number.
           float flow;
-          if (r.forced_flow) {
-            flow = r.forced_gpm;
-          } else {
-            switch ((int) r.flow) {
-              case 0:  flow = id(holding_flow).state;       break;  // HOLDING
-              case 2:  flow = id(bubbles_flow).state;       break;  // BUBBLES
-              case 3:  flow = id(fountain_low_flow).state;  break;  // FOUNTAIN_LOW
-              case 4:  flow = id(fountain_high_flow).state; break;  // FOUNTAIN_HIGH
-              case 5:  flow = id(clean_flow).state;         break;  // CLEAN
-              case 6:  flow = id(booster_flow).state;       break;  // BOOSTER
-              default: flow = id(normal_flow).state;        break;  // NORMAL
-            }
+          switch ((int) r.flow) {
+            case 0:  flow = id(holding_flow).state;       break;  // HOLDING
+            case 2:  flow = id(bubbles_flow).state;       break;  // BUBBLES
+            case 3:  flow = id(fountain_low_flow).state;  break;  // FOUNTAIN_LOW
+            case 4:  flow = id(fountain_high_flow).state; break;  // FOUNTAIN_HIGH
+            case 5:  flow = id(clean_flow).state;         break;  // CLEAN
+            case 6:  flow = id(booster_flow).state;       break;  // BOOSTER
+            default: flow = id(normal_flow).state;        break;  // NORMAL
           }
           id(pump_run_flow)->execute(flow);
       # Push the arbitrated mode name to HA immediately so the dashboard's mode
@@ -1158,7 +1192,7 @@ script:
           auto r = id(pool_ctrl).resolve_plumbing(
               mode, id(pool_ctrl).service_active(), id(pool_ctrl).freeze_active(),
               id(pool_ctrl).cleaning_active(), id(clean_phase_now),
-              sod, rot, id(normal_flow).state);
+              sod, rot, id(freeze_flow).state);
           int owner = (int) r.owner;   // 0=SERVICE 1=FREEZE 2=CLEANING 3=SCENE
 
           if (owner == 1) {            // FREEZE: reject the scene entirely.

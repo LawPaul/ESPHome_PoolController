@@ -41,7 +41,7 @@ struct PlumbingInputs {
   int clean_phase;      // current CleanPhase (only read when cleaning_active)
   int sec_of_day;       // for the freeze rotation phase
   int rotate_s;         // freeze rotation period (s)
-  float normal_flow;    // steady-state flow (freeze forced-flow floor input)
+  float freeze_flow;    // independent freeze circulation target
 };
 
 struct PlumbingResolution {
@@ -73,7 +73,7 @@ inline PlumbingResolution resolve_plumbing(const PlumbingInputs &in) {
 
   // FREEZE: forced circulation + loop rotation; fountains + blower held off.
   if (in.freeze_active) {
-    FreezeDecision f = freeze_plumbing(in.sec_of_day, in.rotate_s, in.normal_flow);
+    FreezeDecision f = freeze_plumbing(in.sec_of_day, in.rotate_s, in.freeze_flow);
     r.owner = PlumbingOwner::FREEZE;
     r.valve1_spa = f.valve1_spa;
     r.valve2_drain = f.valve2_drain;

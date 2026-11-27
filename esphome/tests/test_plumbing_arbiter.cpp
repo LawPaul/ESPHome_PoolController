@@ -18,7 +18,7 @@ static PlumbingInputs mk() {
   in.clean_phase = CLEAN_SCRUB;
   in.sec_of_day = 0;
   in.rotate_s = 300;       // 5 min rotation
-  in.normal_flow = 44.0f;
+  in.freeze_flow = 14.0f;
   return in;
 }
 
@@ -60,24 +60,26 @@ int main() {
   {
     PlumbingInputs in = mk();
     in.freeze_active = true;
-    in.normal_flow = 30.0f;      // below the 48 GPM floor
+    in.freeze_flow = 14.0f;
     // Phase 0 (t=0): pool suction / skimmer.
     in.sec_of_day = 0;
     PlumbingResolution r0 = resolve_plumbing(in);
     assert(r0.owner == PlumbingOwner::FREEZE);
     assert(!r0.valve1_spa && !r0.valve2_drain && !r0.valve3_spa);
     assert(!r0.valve4_fountain && !r0.blower);
-    assert(r0.forced_flow && r0.forced_gpm == 48.0f);   // floored up to 48
+    assert(r0.forced_flow && r0.forced_gpm == 14.0f);
     // Phase 1 (t=rotate_s): pool suction / main drain.
     in.sec_of_day = in.rotate_s;
     PlumbingResolution r1 = resolve_plumbing(in);
     assert(!r1.valve1_spa && r1.valve2_drain && !r1.valve3_spa);
+    assert(r1.forced_gpm == 14.0f);
     // Phase 2 (t=2*rotate_s): spa loop.
     in.sec_of_day = 2 * in.rotate_s;
     PlumbingResolution r2 = resolve_plumbing(in);
     assert(r2.valve1_spa && r2.valve3_spa && !r2.valve4_fountain);
-    // Forced flow keeps the higher of 48 and normal_flow.
-    in.normal_flow = 60.0f;
+    assert(r2.forced_gpm == 14.0f);
+    // Higher configured targets remain available.
+    in.freeze_flow = 60.0f;
     assert(resolve_plumbing(in).forced_gpm == 60.0f);
   }
 

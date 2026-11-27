@@ -34,6 +34,21 @@ against the target pool and applicable equipment manuals.
 - Home Assistant dashboard and service controls
 - Host-side C++ tests for the framework-independent control logic
 
+### Freeze circulation
+
+`Freeze Protection Flow` is an independent, adjustable target (14 GPM by
+default), not a minimum of 48 GPM or a copy of `Pump Normal Flow`. Below 20 GPM,
+freeze uses the same measured-flow RPM control as idle holding. It establishes
+at 20 GPM after entry or valve rotation, then trims RPM toward the target.
+Targets of 20 GPM or higher use the pump's native flow control.
+
+Valve-travel interlocks, temperature hysteresis, minimum run time, loop rotation,
+and outdoor-sensor fail-safe protection remain active. Failed low-flow recovery
+parks the pump at 20 GPM and raises `Freeze Flow Loop Fault`; inspect the plumbing
+and flow before resuming. Verify circulation on the skimmer, main-drain, and spa
+loops at the chosen target. The default is not a certified freeze-safe minimum,
+and circulation is not a substitute for winterization during prolonged hard freezes.
+
 ## Repository layout
 
 - [esphome/pool-controller.yaml](esphome/pool-controller.yaml) — main ESPHome configuration

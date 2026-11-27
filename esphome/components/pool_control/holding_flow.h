@@ -235,6 +235,14 @@ class HoldingFlowController {
     return phase_ == Phase::Off || phase_ == Phase::Hold;
   }
 
+  void restart() {
+    if (phase_ == Phase::Fault)
+      return;
+    phase_ = Phase::Off;
+    noflow_since_ = 0;
+    cmd_rpm_ = 0.0f;
+  }
+
   // Manual reset: drop back to Off so the next tick re-establishes cleanly.
   void reset_fault() {
     phase_ = Phase::Off;

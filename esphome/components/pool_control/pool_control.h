@@ -98,22 +98,22 @@ class PoolControl : public Component {
   // One freeze tick: hysteresis + loop-rotation decision. Caller handles the
   // service-mode override and NaN temperature (both mean "skip this tick").
   FreezeDecision freeze_tick(float temp_c, float threshold_c, float hysteresis_c,
-                             int sec_of_day, int rotate_s, float normal_flow,
+                             int sec_of_day, int rotate_s, float freeze_flow,
                              uint32_t active_elapsed_ms = 0,
                              uint32_t min_runtime_ms = 0) const {
     return esphome::pool_control::freeze_tick(temp_c, threshold_c, hysteresis_c,
                                               modes_.freeze_active(), sec_of_day,
-                                              rotate_s, normal_flow,
+                                              rotate_s, freeze_flow,
                                               active_elapsed_ms, min_runtime_ms);
   }
 
   // Fail-safe freeze variant: the outdoor probe is unreadable/stale, so protect
   // anyway (caller decides when via temp_sensor_stale + raises the alarm).
   FreezeDecision freeze_failsafe(float threshold_c, float hysteresis_c,
-                                 int sec_of_day, int rotate_s, float normal_flow) const {
+                                 int sec_of_day, int rotate_s, float freeze_flow) const {
     return esphome::pool_control::freeze_failsafe(threshold_c, hysteresis_c,
                                                  modes_.freeze_active(), sec_of_day,
-                                                 rotate_s, normal_flow);
+                                                 rotate_s, freeze_flow);
   }
   // Has a periodically-updated temperature source gone stale (NaN readings stop
   // refreshing last_seen)? Lets the freeze lambda fail safe.
@@ -309,6 +309,15 @@ class PoolControl : public Component {
   }
   void holding_reset_fault() { hold_.reset_fault(); }
 
+  FreezeFlowController::Out freeze_flow_tick(
+      uint32_t now_ms, bool active, int circuit, bool travelling,
+      bool pump_running, float target_flow, float flow_avg, float rpm_now,
+      bool no_flow, uint16_t steady_count) {
+    return freeze_flow_.tick(now_ms, active, circuit, travelling, pump_running,
+                             target_flow, flow_avg, rpm_now, no_flow, steady_count);
+  }
+  bool freeze_flow_faulted() const { return freeze_flow_.faulted(); }
+
   // --- Always-on supervisor (booster guard + status LED) ---
   SupervisorOutputs supervise(bool pump_running, bool pump_priming,
                               bool pump_alarm, bool service, bool freeze,
@@ -341,10 +350,10 @@ class PoolControl : public Component {
   PlumbingResolution resolve_plumbing(int base_mode, bool service,
                                       bool freeze_active, bool cleaning_active,
                                       int clean_phase, int sec_of_day,
-                                      int rotate_s, float normal_flow) const {
+                                      int rotate_s, float freeze_flow) const {
     return esphome::pool_control::resolve_plumbing(PlumbingInputs{
         base_mode, service, freeze_active, cleaning_active, clean_phase,
-        sec_of_day, rotate_s, normal_flow});
+        sec_of_day, rotate_s, freeze_flow});
   }
 
  protected:
@@ -355,6 +364,7 @@ class PoolControl : public Component {
   bool boost_active_{false};
   DemandObserver demand_;
   HoldingFlowController hold_;
+  FreezeFlowController freeze_flow_;
   StalenessLatch pump_comms_latch_;
   StalenessLatch cell_comms_latch_;
   StalenessLatch outdoor_temp_latch_;

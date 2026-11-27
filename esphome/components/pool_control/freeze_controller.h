@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cmath>
+#include "holding_flow.h"
 
 namespace esphome {
 namespace pool_control {
@@ -20,7 +21,7 @@ struct FreezeDecision {
   bool active{false};    // desired freeze state after this tick
   bool entered{false};   // transitioned inactive -> active this tick
   bool exited{false};    // transitioned active -> inactive this tick
-  float forced_flow{0};  // pump flow (GPM) to command on entry
+  float forced_flow{0};  // circulation target (GPM), including software low-flow control
   int phase{0};          // 0/1/2 rotation phase (for logging)
   bool valve1_spa{false};   // suction: spa (else pool)
   bool valve2_drain{false}; // pool-loop sub-select: main drain (else skimmer); apply only when !valve1_spa
@@ -38,7 +39,7 @@ struct FreezeDecision {
 // inactive); ignored on entry. Both default to 0 = no run-on floor.
 inline FreezeDecision freeze_tick(float temp_c, float threshold_c, float hysteresis_c,
                                   bool was_active, int sec_of_day, int rotate_s,
-                                  float normal_flow,
+                                  float freeze_flow,
                                   uint32_t active_elapsed_ms = 0,
                                   uint32_t min_runtime_ms = 0) {
   FreezeDecision d;
@@ -54,11 +55,7 @@ inline FreezeDecision freeze_tick(float temp_c, float threshold_c, float hystere
   d.entered = d.active && !was_active;
   d.exited = !d.active && was_active;
 
-  // Vigorous circulation on entry: at least 48 GPM, or the normal flow if higher.
-  float f = normal_flow;
-  if (f < 48.0f)
-    f = 48.0f;
-  d.forced_flow = f;
+  d.forced_flow = freeze_flow;
 
   int phase = (rotate_s > 0) ? (((sec_of_day % (3 * rotate_s)) + 3 * rotate_s) % (3 * rotate_s)) / rotate_s : 0;
   d.phase = phase;
@@ -84,9 +81,9 @@ inline bool temp_sensor_stale(uint32_t now_ms, uint32_t last_seen_ms,
 // are identical to a real freeze — only the trigger differs.
 inline FreezeDecision freeze_failsafe(float threshold_c, float hysteresis_c,
                                       bool was_active, int sec_of_day,
-                                      int rotate_s, float normal_flow) {
+                                      int rotate_s, float freeze_flow) {
   return freeze_tick(-1000.0f, threshold_c, hysteresis_c, was_active,
-                     sec_of_day, rotate_s, normal_flow);
+                     sec_of_day, rotate_s, freeze_flow);
 }
 
 // Just the plumbing targets for an ACTIVE freeze (rotation valves + forced
@@ -96,10 +93,66 @@ inline FreezeDecision freeze_failsafe(float threshold_c, float hysteresis_c,
 // only the rotation (a pure function of sec_of_day / rotate_s) and the forced
 // flow are meaningful in the returned decision.
 inline FreezeDecision freeze_plumbing(int sec_of_day, int rotate_s,
-                                      float normal_flow) {
+                                      float freeze_flow) {
   return freeze_tick(-1000.0f, 0.0f, 1.0f, true, sec_of_day, rotate_s,
-                     normal_flow);
+                     freeze_flow);
 }
+
+// Separate state from idle holding: each freeze circuit must establish its own
+// hydraulic reference, without clearing recovery history on every rotation.
+class FreezeFlowController {
+ public:
+  using Out = HoldingFlowController::Out;
+  using Phase = HoldingFlowController::Phase;
+  using Mode = HoldingFlowController::Mode;
+
+  Out tick(uint32_t now_ms, bool active, int circuit, bool travelling,
+           bool pump_running, float target_flow, float flow_avg, float rpm_now,
+           bool no_flow, uint16_t steady_count) {
+    if (!active) {
+      circuit_ = -1;
+      target_ = 0.0f;
+      return loop_.tick(now_ms, false, pump_running, target_flow, flow_avg,
+                        rpm_now, no_flow, steady_count);
+    }
+    const bool changed = circuit != circuit_ || target_flow != target_;
+    if (changed || travelling)
+      loop_.restart();
+    if (travelling) {
+      circuit_ = -1;
+      return Out{loop_.phase(), Mode::Flow, loop_.establish_flow, false};
+    }
+    circuit_ = circuit;
+    target_ = target_flow;
+
+    if (target_flow >= loop_.establish_flow) {
+      loop_.tick(now_ms, false, pump_running, target_flow, flow_avg,
+                 rpm_now, no_flow, steady_count);
+      return Out{Phase::Off, Mode::Flow, target_flow, changed || !pump_running};
+    }
+    if (!pump_running) {
+      if (loop_.faulted())
+        return Out{Phase::Fault, Mode::Flow, loop_.establish_flow, true};
+      if (loop_.phase() != Phase::Establish)
+        loop_.restart();
+    }
+    const bool valid = pump_running && std::isfinite(flow_avg) &&
+                       std::isfinite(rpm_now) && rpm_now > 0.0f;
+    if (loop_.phase() == Phase::Establish &&
+        flow_avg < loop_.establish_flow - loop_.deadband_gpm)
+      steady_count = 0;
+    // Freeze must start the pump, not wait for it to already be running.
+    return loop_.tick(now_ms, true, true, target_flow, flow_avg, rpm_now,
+                      no_flow || !valid, valid ? steady_count : 0);
+  }
+
+  bool faulted() const { return loop_.faulted(); }
+
+ protected:
+  HoldingFlowController loop_;
+  int circuit_{-1};
+  float target_{0.0f};
+};
 
 }  // namespace pool_control
 }  // namespace esphome

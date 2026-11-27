@@ -197,8 +197,8 @@ switch:
   # (gpm) one. The pump's flow mode floors at 20 GPM; speed mode reaches 450 rpm,
   # and power goes as rpm^3, so this is the low-power circulation lever (see the
   # Holding RPM number and the pump_run_rpm script). Affects ONLY the Pool/Auto
-  # holding scene — every other scene, and freeze protection, keep their GPM
-  # setpoints because they have real hydraulic duties.
+  # holding scene. Freeze uses its own flow target and feedback controller,
+  # independent of this fixed-RPM override.
   #
   # Trade-off to accept before enabling: nothing closed-loop is holding flow any
   # more, so as the sand filter loads, flow DROPS at the fixed rpm instead of the
@@ -856,6 +856,17 @@ binary_sensor:
     entity_category: diagnostic
     device_class: problem
     lambda: "return id(pool_ctrl).holding_faulted();"
+
+  - platform: template
+    name: "Freeze Flow Loop Fault"
+    id: freeze_flow_loop_fault
+    entity_category: diagnostic
+    device_class: problem
+    lambda: "return id(pool_ctrl).freeze_flow_faulted();"
+    on_press:
+      - logger.log:
+          level: ERROR
+          format: "Freeze flow recovery failed: parked at 20 GPM; check circulation on all loops"
 
   # --- RS485 comms watchdog -------------------------------------------
   # Telemetry refreshes each ~30s poll. If a device's relay has been powered

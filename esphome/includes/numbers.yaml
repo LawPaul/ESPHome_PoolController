@@ -97,11 +97,9 @@ number:
     entity_category: config
     # Target flow for normal circulation, in the pump's native GPM. Native
     # flow mode holds this by trimming its own RPM. The command is a single
-    # byte of GPM, so the ceiling is 255 GPM. 28 GPM matches the holding
-    # baseline (low-power) for the spa/spillover/freeze paths.
-    # Floor is the pump's `min_flow` (10, experimental), NOT a recommendation:
-    # this value is also what freeze protection commands, so it must stay high
-    # enough to actually move water through the exposed plumbing.
+    # byte of GPM, so the ceiling is 255 GPM. Freeze circulation has its own
+    # independent target. Floor is the pump's `min_flow` (10, experimental);
+    # native flow mode still clamps to 20 GPM.
     min_value: 10
     max_value: 110
     step: 1
@@ -364,6 +362,28 @@ number:
     initial_value: 0
     mode: box
     icon: "mdi:pipe-valve"
+
+  - platform: template
+    name: "Freeze Protection Flow"
+    id: freeze_flow
+    entity_category: config
+    # Below 20 GPM, reuse the measured-flow RPM loop. Each valve rotation
+    # establishes at 20 GPM before trimming to this target.
+    min_value: 14
+    max_value: 66
+    step: 0.5
+    unit_of_measurement: "gal/min"
+    optimistic: true
+    restore_value: true
+    initial_value: 14
+    mode: box
+    icon: "mdi:snowflake"
+    on_value:
+      - if:
+          condition:
+            lambda: 'return id(booted) && id(pool_ctrl).freeze_active();'
+          then:
+            - script.execute: apply_plumbing_now
 
   - platform: template
     name: "Freeze Protection Threshold"
